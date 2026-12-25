@@ -1,5 +1,45 @@
 # 照片整理工具
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-blue.svg)](https://www.python.org/downloads/)
+[![Releases](https://img.shields.io/github/v/release/Jklu168/photo-organizer?label=Releases&color=brightgreen)](https://github.com/Jklu168/photo-organizer/releases)
+
+一鍵把雜亂的照片依「年-月-地點」整理好資料夾，並找出重複照片移到「待刪」，Windows 與 macOS 都能用的免費小工具。
+
+![照片整理工具介面](docs/screenshot.svg)
+
+> ### 🛡️ 安心使用
+>
+> - **預設只預覽**：第一次產生的是「整理計畫」，**不會修改、重新命名或移動任何檔案**，你可以先慢慢看。
+> - **絕不刪除照片**：程式**不會刪除任何原始照片**。
+> - **重複照片只是搬走**：判定為重複的照片只會**移到**根目錄下的 `待刪/<年份>/`，由你自己檢查後再決定要不要刪除。
+> - 真正執行前會再跳出確認視窗，按「是」才會開始整理。
+
+## 快速下載（免裝 Python）
+
+不想安裝 Python、也不想用終端機的話，直接下載打包好的執行檔，點兩下就能開啟彩色視窗：
+
+👉 **下載頁：https://github.com/Jklu168/photo-organizer/releases**
+
+### Windows
+
+1. 在下載頁最新版本的 **Assets** 裡，下載 `PhotoOrganizer-Windows.exe`。
+2. 點兩下 `PhotoOrganizer-Windows.exe` 即可開啟。
+3. 如果出現藍色的「Windows 已保護您的電腦」（SmartScreen），因為程式沒有購買數位簽章，請按「**其他資訊**」→「**仍要執行**」。
+
+### macOS
+
+1. 在下載頁最新版本的 **Assets** 裡，下載 `PhotoOrganizer-macOS.zip`。
+2. 點兩下 zip 解壓縮，得到 `PhotoOrganizer.app`，可以把它拖到「應用程式」資料夾。
+3. **第一次開啟**：因為程式沒有經過 Apple 公證，直接點兩下可能會說「無法打開」。請對 `PhotoOrganizer.app` **按右鍵（或按住 Control 點一下）→ 選「打開」→ 再按「打開」**，之後就能直接點兩下開啟。
+4. 如果仍被擋住，到「系統設定 → 隱私權與安全性」，往下找到提示後按「**強制打開**」。
+5. 如果出現「已損毀，無法打開」，打開「終端機」執行下面這行（把路徑換成 app 實際位置）後再重新打開：
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/PhotoOrganizer.app
+   ```
+
+> 下載頁如果還沒有檔案，代表第一個版本正在由 GitHub 自動打包，稍後再重新整理即可；也可以先用下面「安裝」的方式從原始碼執行。
+
 依照片的 EXIF 拍攝日期與 GPS 地點，把照片資料夾重新命名為「年-月-地點」（例如 `2023-05-臺北市信義區`），並用 imagehash 感知雜湊找出重複或相似的照片，移到根目錄下的 `待刪/<年份>/`。也可以選擇把保留的照片重新命名為 `YYYYMMDD_HHMMSS.ext`。
 
 **預設只會印出整理計畫，不會修改、重新命名或移動任何檔案。** 確認計畫後才需要執行。
@@ -78,3 +118,14 @@ python photo_organizer.py --root "D:/照片" --year 2023 --rename-files --execut
 - **照片重新命名（可選）**：依每張照片的拍攝時間（與上面相同的日期來源順序）把保留的照片改名為 `YYYYMMDD_HHMMSS.ext`，副檔名轉為小寫，例如 `20230510_100005.jpg`。同一資料夾內同一秒有多張照片（例如連拍）時，依原檔名排序加上 `_01`、`_02`……，例如 `20230510_100000_01.jpg`。已經是目標名稱的照片不會變更。要移到 `待刪` 的重複照片不會改名，移過去時保留原檔名，方便追溯。目標名稱若被不會移動的其他檔案占用，會改用下一個可用的 `_NN`。改名採兩階段暫存方式，名稱互換也不會互相覆蓋。只處理本次選擇年份的照片。
 - **分年處理**：重複照片只在同一年份的照片之間比對；處理某一年不會動到其他年份的資料夾與照片。
 - **執行順序**：先移動重複照片，再於原資料夾內重新命名照片（若有啟用），最後由深到淺重新命名資料夾（透過暫存名稱避免名稱互換時互相覆蓋），不會覆蓋既有檔案。
+
+## 常見問題
+
+- **macOS 打開後是一片空白或白色視窗**：通常是用到 macOS 內建的舊版 Python（Tk 太舊）。請到 [Python 官方 macOS 下載頁](https://www.python.org/downloads/macos/) 安裝新版 Python，或改用上面「快速下載」的 `.app`。
+- **出現 `ModuleNotFoundError: No module named 'PIL'`（或 `imagehash`、`geopy`）**：套件還沒裝好，請在專案資料夾執行 `pip install -r requirements.txt`（macOS 可用 `pip3`）。
+- **出現 `Could not open requirements file ... requirements.txt`**：終端機目前不在專案資料夾。先輸入 `cd `（後面加一個空白），把專案資料夾拖進終端機，按 Enter，再重新執行。
+- **iPhone 的 `.heic` 照片沒有被處理**：需要另外安裝 `pip install pillow-heif`。免裝 Python 的執行檔若未包含此套件，會略過 HEIC / HEIF。
+- **地點都顯示「未知地點」**：照片可能沒有 GPS 資訊；或是沒有網路、線上查詢被關閉。第一次線上查詢需要網路，查過的地點會存進快取。
+- **查地點時出現憑證錯誤（macOS）**：到安裝 Python 時出現的資料夾，點兩下 `Install Certificates.command`，再重新開啟程式。
+- **想反悔**：執行前可以先備份照片資料夾。重複照片都還在 `待刪` 裡，沒有被刪除，可以自行搬回原處。
+
