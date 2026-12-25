@@ -38,7 +38,7 @@
    xattr -dr com.apple.quarantine /Applications/PhotoOrganizer.app
    ```
 
-> 下載頁如果還沒有檔案，代表第一個版本正在由 GitHub 自動打包，稍後再重新整理即可；也可以先用下面「安裝」的方式從原始碼執行。
+> 目前最新版本是 [v1.0.0](https://github.com/Jklu168/photo-organizer/releases/tag/v1.0.0)。macOS 執行檔是在 Apple Silicon（arm64）上打包的，適用於 M1 及更新的 Mac；Intel Mac 請改用下面「安裝」的方式從原始碼執行。
 
 依照片的 EXIF 拍攝日期與 GPS 地點，把照片資料夾重新命名為「年-月-地點」（例如 `2023-05-臺北市信義區`），並用 imagehash 感知雜湊找出重複或相似的照片，移到根目錄下的 `待刪/<年份>/`。也可以選擇把保留的照片重新命名為 `YYYYMMDD_HHMMSS.ext`。
 
