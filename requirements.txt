@@ -1,0 +1,6 @@
+Pillow>=9.0
+ImageHash>=4.3
+geopy>=2.3
+
+# 選用：支援 iPhone 的 HEIC / HEIF 照片（不安裝時會略過 .heic / .heif）
+# pillow-heif>=0.13
