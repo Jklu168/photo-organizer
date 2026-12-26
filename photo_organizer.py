@@ -113,7 +113,7 @@ class PhotoInfo:
     path: Path
     folder: Path
     dt: Optional[datetime]
-    date_source: str          # exif / filename / filename_ym / folder / mtime / unknown
+    date_source: str          # exif / filename / filename_line / filename_ym / folder / mtime / unknown
     gps: Optional[tuple]      # (緯度, 經度) 或 None
     width: int = 0
     height: int = 0
@@ -121,7 +121,7 @@ class PhotoInfo:
     location: Optional[str] = None
     phash: object = None
     error: Optional[str] = None
-    date_precision: str = "time"   # time / day / month / year / unknown
+    date_precision: str = "time"   # time / day / line_day / month / year / unknown
     seq: Optional[int] = None      # 檔名「年月＋序號」中的序號
     root: Optional[Path] = None    # 掃描時的根目錄（用於資料夾日期與未知日期的相對路徑）
 
@@ -337,29 +337,29 @@ _FN_SEP_DATETIME = re.compile(
     r"(?<!\d)(\d{4})[-._](\d{2})[-._](\d{2})"          # 日期
     r"(?:[ _T-]+(?:at[ _]+)?)(\d{2})[-._:]?(\d{2})[-._:]?(\d{2})"  # 時間
     r"(?!\d)"
-)
+, re.IGNORECASE)
 # 2) 20260301_131216599_iOS、IMG_20230510_142030、PXL_20240102_093015123、Screenshot_20240102-093015、20230510142030
 _FN_COMPACT_DATETIME = re.compile(
     r"(?<!\d)(\d{4})(\d{2})(\d{2})[_\- ]?(\d{2})(\d{2})(\d{2})(?:\d{1,6})?(?!\d)"
-)
+, re.IGNORECASE)
 # 3) 只有日期：2023-05-10、2023.05.10、20230510_trip
-_FN_SEP_DATE = re.compile(r"(?<!\d)(\d{4})[-._](\d{2})[-._](\d{2})(?!\d)")
-_FN_COMPACT_DATE = re.compile(r"(?<!\d)(\d{4})(\d{2})(\d{2})(?!\d)")
+_FN_SEP_DATE = re.compile(r"(?<!\d)(\d{4})[-._](\d{2})[-._](\d{2})(?!\d)", re.IGNORECASE)
+_FN_COMPACT_DATE = re.compile(r"(?<!\d)(\d{4})(\d{2})(\d{2})(?!\d)", re.IGNORECASE)
 
 # 年月＋序號 / 只有年月
 # 2023年12月_001、2023年8月
-_FN_CN_YM = re.compile(r"(?<!\d)(\d{4})\s*年\s*(\d{1,2})\s*月(?:\s*[-_. ]\s*|\s*)(\d{1,4})?(?!\d)")
+_FN_CN_YM = re.compile(r"(?<!\d)(\d{4})\s*年\s*(\d{1,2})\s*月(?:\s*[-_. ]\s*|\s*)(\d{1,4})?(?!\d)", re.IGNORECASE)
 # 2023-12-001、2023-12-35、2023.12.001、2023_12_015
-_FN_SEP_YM_SEQ = re.compile(r"(?<!\d)(\d{4})[-._](\d{1,2})[-._ ](\d{1,4})(?!\d)")
+_FN_SEP_YM_SEQ = re.compile(r"(?<!\d)(\d{4})[-._](\d{1,2})[-._ ](\d{1,4})(?!\d)", re.IGNORECASE)
 # 202312-001、202312_015、202312 01
-_FN_COMPACT_YM_SEQ = re.compile(r"(?<!\d)(\d{4})(\d{2})[-_ ](\d{1,4})(?!\d)")
+_FN_COMPACT_YM_SEQ = re.compile(r"(?<!\d)(\d{4})(\d{2})[-_ ](\d{1,4})(?!\d)", re.IGNORECASE)
 # 只有年月：2023-12、2023.12、2023_12、202312
-_FN_SEP_YM = re.compile(r"(?<!\d)(\d{4})[-._](\d{1,2})(?!\d)")
-_FN_COMPACT_YM = re.compile(r"(?<!\d)(\d{4})(\d{2})(?!\d)")
+_FN_SEP_YM = re.compile(r"(?<!\d)(\d{4})[-._](\d{1,2})(?!\d)", re.IGNORECASE)
+_FN_COMPACT_YM = re.compile(r"(?<!\d)(\d{4})(\d{2})(?!\d)", re.IGNORECASE)
 
 # 資料夾：月資料夾 12月、8月
-_FOLDER_MONTH_ONLY = re.compile(r"^\s*(\d{1,2})\s*月\s*$")
-_FOLDER_YEAR_ONLY = re.compile(r"(?<!\d)((?:19|20)\d{2})(?:\s*年)?(?!\d)")
+_FOLDER_MONTH_ONLY = re.compile(r"^\s*(\d{1,2})\s*月\s*$", re.IGNORECASE)
+_FOLDER_YEAR_ONLY = re.compile(r"(?<!\d)((?:19|20)\d{2})(?:\s*年)?(?!\d)", re.IGNORECASE)
 
 
 @dataclass
@@ -433,6 +433,123 @@ def parse_full_datetime_from_filename(name) -> Optional[DateGuess]:
     return None
 
 
+def _expand_two_digit_year(yy) -> int:
+    """兩位數年份：90–99 → 1990–1999，00–89 → 2000–2089。"""
+    yy = int(yy)
+    return 1900 + yy if yy >= 90 else 2000 + yy
+
+
+# 兩位數年份（有分隔符）：26-03-14、25.03.14_1、25_03_14
+_FN_YY_SEP_DATE = re.compile(
+    r"(?<!\d)(\d{2})([-._])(\d{1,2})\2(\d{1,2})(?:[-_](\d{1,5}))?(?!\d)", re.IGNORECASE
+)
+# 月-日-年：03-14-2025、03_14_2025_1、03-14-25
+_FN_MDY_SEP = re.compile(
+    r"(?<!\d)(\d{1,2})([-._])(\d{1,2})\2(\d{4}|\d{2})(?:[-_](\d{1,5}))?(?!\d)", re.IGNORECASE
+)
+# 月日年緊湊：03142025
+_FN_MDY_COMPACT = re.compile(r"(?<!\d)(\d{2})(\d{2})(\d{4})(?!\d)")
+
+
+def parse_short_year_full_date(name) -> Optional[DateGuess]:
+    """
+    解析兩位數年份或「月-日-年」的完整日期（含日），可帶結尾序號。
+
+    * 年-月-日（兩位數年）：26-03-14、25.03.14_1、25_03_14
+    * 月-日-年：03-14-2025、03_14_2025_1、03142025、03-14-25
+    四位數年的 ISO 日期已在 parse_full_datetime_from_filename 先處理，因此有歧義時 ISO 優先。
+    這些格式重新命名時使用 YYYYMMDD_序號。
+    """
+    stem = _stem_of(name)
+
+    def seq_of(text):
+        return int(text) if text else None
+
+    for m in _FN_YY_SEP_DATE.finditer(stem):
+        yy, _sep, mo, dd, seq = m.groups()
+        dt = _valid_filename_datetime(_expand_two_digit_year(yy), mo, dd)
+        if dt is not None:
+            return DateGuess(dt, "seq_day", seq_of(seq))
+
+    for m in _FN_MDY_SEP.finditer(stem):
+        mo, _sep, dd, yy, seq = m.groups()
+        # 兩位數的第三段若 <= 12，視為「月-日_序號」（例如 03_14_01），不當成年份
+        if len(yy) == 2 and int(yy) <= 12:
+            continue
+        year = int(yy) if len(yy) == 4 else _expand_two_digit_year(yy)
+        dt = _valid_filename_datetime(year, mo, dd)
+        if dt is not None:
+            return DateGuess(dt, "seq_day", seq_of(seq))
+
+    for m in _FN_MDY_COMPACT.finditer(stem):
+        mo, dd, year = m.groups()
+        dt = _valid_filename_datetime(year, mo, dd)
+        if dt is not None:
+            return DateGuess(dt, "seq_day", None)
+    return None
+
+
+# 檔名結尾的 6 位數 YYMMDD，可再接序號（任何前綴）
+_LINE_ALB_PREFIX = re.compile(r"^LINE_ALB", re.IGNORECASE)
+_YYMMDD_TAIL = re.compile(r"(?<!\d)(\d{2})(\d{2})(\d{2})(?:[-_](\d{1,5}))?$", re.IGNORECASE)
+
+
+def parse_line_album_datetime(name) -> Optional[DateGuess]:
+    """
+    解析檔名結尾的 6 位數日期 YYMMDD 與可選序號，不限前綴。
+
+    例如 LINE_ALBUM_埃及熱氣球_250314_1、line_alb_250314_1、photo_250314_1、trip-260314_02。
+    只看結尾，因此名稱中間的數字（2025、202503）不會干擾。
+    YY：90–99 → 1990–1999，00–89 → 2000–2089；日期須合法。
+
+    相容保護：非 LINE_ALB 開頭的檔名，若這 6 位數本身是「年月」
+    （前 4 碼為 1990–2099 的年份，第 5–6 碼為 01–12 的月份，例如 202312-001、201205-001），
+    則交給年月規則處理，不當成 YYMMDD。
+    """
+    stem = _stem_of(name)
+    m = _YYMMDD_TAIL.search(stem)
+    if not m:
+        return None
+    yy, mo, dd, seq = m.groups()
+    six = yy + mo + dd
+    is_line = bool(_LINE_ALB_PREFIX.match(stem))
+    if not is_line and six[:2] in ("19", "20"):
+        if _valid_year_month(six[:4], six[4:6]) is not None:
+            return None
+    year = _expand_two_digit_year(yy)
+    dt = _valid_filename_datetime(year, mo, dd)
+    if dt is None:
+        return None
+    return DateGuess(dt, "seq_day", int(seq) if seq is not None else None)
+
+
+# 只有月日：03-14_熱氣球、03_14_01、3月14日_01、03.14_trip
+_FN_MD_SEP = re.compile(r"(?<!\d)(\d{1,2})[-._](\d{1,2})(?:[-_](\d{1,5}))?(?!\d)")
+_FN_MD_CN = re.compile(r"(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})\s*日(?:\s*[-_]?\s*(\d{1,5}))?(?!\d)")
+
+
+def parse_month_day_from_filename(name) -> Optional[tuple]:
+    """
+    解析檔名中只有月、日（沒有年）的日期。
+    必須有明確分隔符 - _ . 或「月」「日」，避免把 IMG_1234 這類相機編號誤判。
+    回傳 (月, 日, 序號或 None)，找不到回傳 None。
+    """
+    stem = _stem_of(name)
+    for rx in (_FN_MD_CN, _FN_MD_SEP):
+        for m in rx.finditer(stem):
+            mo, dd = int(m.group(1)), int(m.group(2))
+            if not (1 <= mo <= 12 and 1 <= dd <= 31):
+                continue
+            # 排除 2 月 30 日等不存在的日期（用閏年 2000 檢查 2/29）
+            try:
+                datetime(2000, mo, dd)
+            except ValueError:
+                continue
+            seq = int(m.group(3)) if m.group(3) else None
+            return (mo, dd, seq)
+    return None
+
+
 def parse_year_month_from_filename(name) -> Optional[DateGuess]:
     """
     從檔名擷取「年月」或「年月＋序號」。
@@ -488,6 +605,10 @@ def parse_year_month_from_filename(name) -> Optional[DateGuess]:
 def parse_datetime_from_filename(name) -> Optional[datetime]:
     """相容舊介面：回傳檔名中的日期時間（完整日期優先，其次年月）。"""
     g = parse_full_datetime_from_filename(name)
+    if g is None:
+        g = parse_short_year_full_date(name)
+    if g is None:
+        g = parse_line_album_datetime(name)
     if g is None:
         g = parse_year_month_from_filename(name)
     return None if g is None else g.dt
@@ -687,18 +808,39 @@ def read_photo_metadata(path: Path, use_mtime_fallback: bool = True, root: Optio
 
     if info.date_source != "exif":
         full = parse_full_datetime_from_filename(path.name)
-        ym = None if full is not None else parse_year_month_from_filename(path.name)
+        short = None if full is not None else parse_short_year_full_date(path.name)
+        line = None if (full is not None or short is not None) else parse_line_album_datetime(path.name)
+        ym = None if (full is not None or short is not None or line is not None) else parse_year_month_from_filename(path.name)
+        md = None
+        if full is None and short is None and line is None and ym is None:
+            md = parse_month_day_from_filename(path.name)
         folder_guess = folder_date_for(path, root)
         chosen = None
         source = "unknown"
         if full is not None:
             chosen, source = full, "filename"
+        elif short is not None:
+            chosen, source = short, "filename"
+        elif line is not None:
+            chosen, source = line, "filename_yymmdd"
         elif ym is not None:
             chosen, source = ym, "filename_ym"
-        elif folder_guess is not None:
+        elif md is not None:
+            # 只有月日：年份取自資料夾名稱；沒有資料夾年份時，若允許修改時間備援則用修改時間的年份
+            year = None
+            if folder_guess is not None:
+                year = folder_guess.dt.year
+            elif use_mtime_fallback and mtime is not None:
+                year = mtime.year
+            if year is not None:
+                dt = _valid_filename_datetime(year, md[0], md[1])
+                if dt is not None:
+                    chosen, source = DateGuess(dt, "seq_day", md[2]), "filename_md"
+        if chosen is None and md is None and folder_guess is not None:
             chosen, source = folder_guess, "folder"
-        elif use_mtime_fallback and mtime is not None:
+        elif chosen is None and md is None and use_mtime_fallback and mtime is not None:
             chosen, source = DateGuess(mtime, "time"), "mtime"
+        # 只有月日但找不到年份：維持未知日期，不用資料夾的年月或修改時間的完整日期取代
         if chosen is not None:
             info.dt = chosen.dt
             info.date_source = source
@@ -942,7 +1084,7 @@ def scan_photos(root: Path, progress: ProgressCB = None, cancel: Optional[thread
     return photos
 
 
-_YEAR_IN_NAME = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
+_YEAR_IN_NAME = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)", re.IGNORECASE)
 
 
 def scan_years(root: Path, photos: Optional[list] = None) -> list:
@@ -1326,6 +1468,7 @@ def plan_file_renames(photos: list, moved_srcs: set, target_years: set) -> list:
     規劃保留照片的重新命名。
 
     * 有完整日期（EXIF、檔名完整日期、修改時間）：YYYYMMDD_HHMMSS.<小寫副檔名>。
+    * LINE 相簿（檔名結尾 YYMMDD）：YYYYMMDD_序號.<小寫副檔名>，保留原本序號；沒有序號則依序編號。
     * 只有年月（檔名年月＋序號，或資料夾年月）：YYYYMM_序號.<小寫副檔名>，保留原本序號；沒有序號則依原檔名順序編號。
     * 只有年份：YYYY_序號.<小寫副檔名>。
     * 完全沒有日期（dt is None）：不重新命名，保留原檔名。
@@ -1364,6 +1507,7 @@ def plan_file_renames(photos: list, moved_srcs: set, target_years: set) -> list:
 
         full = [ph for ph in candidates if ph.date_precision in ("time", "day")]
         partial = [ph for ph in candidates if ph.date_precision in ("month", "year")]
+        line_days = [ph for ph in candidates if ph.date_precision in ("line_day", "seq_day")]
 
         groups = defaultdict(list)
         for ph in full:
@@ -1422,6 +1566,37 @@ def plan_file_renames(photos: list, moved_srcs: set, target_years: set) -> list:
                 next_seq = max(next_seq, seq + 1)
                 assigned.add(_norm(name))
                 note = "只有年月，使用年月＋序號" if ph.date_precision == "month" else "只有年份，使用年份＋序號"
+                if ph.seq is not None and seq != ph.seq:
+                    note += "（序號衝突，改用下一個）"
+                planned.append((ph, name, note))
+
+        # LINE 相簿：完整日期 + 序號，YYYYMMDD_001
+        lgroups = defaultdict(list)
+        for ph in line_days:
+            _, ext = _split_ext_lower(ph.path.name)
+            lgroups[(ph.dt.strftime("%Y%m%d"), ext)].append(ph)
+
+        for (prefix, ext), members in sorted(lgroups.items()):
+            members.sort(key=lambda ph: (ph.seq is None, ph.seq if ph.seq is not None else 0, ph.path.name, str(ph.path)))
+            used_seq = set()
+            next_seq = 1
+            for ph in members:
+                if ph.seq is not None and ph.seq not in used_seq:
+                    seq = ph.seq
+                else:
+                    seq = next_seq
+                    while seq in used_seq:
+                        seq += 1
+                width = max(3, len(str(seq)))
+                name = f"{prefix}_{seq:0{width}d}{ext}"
+                while _norm(name) in assigned and _norm(name) != _norm(ph.path.name):
+                    seq += 1
+                    width = max(3, len(str(seq)))
+                    name = f"{prefix}_{seq:0{width}d}{ext}"
+                used_seq.add(seq)
+                next_seq = max(next_seq, seq + 1)
+                assigned.add(_norm(name))
+                note = "完整日期＋序號"
                 if ph.seq is not None and seq != ph.seq:
                     note += "（序號衝突，改用下一個）"
                 planned.append((ph, name, note))
