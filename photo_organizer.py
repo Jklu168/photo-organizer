@@ -7,8 +7,12 @@
 功能：
 1. 讀取照片 EXIF（拍攝日期、GPS），將「直接含有照片的資料夾」規劃重新命名為「年-月-地點」
    （例如 2023-05-臺北市信義區）。地點以 geopy + Nominatim 反查為繁體中文，含本機 JSON 快取、
-   每秒最多 1 次請求的限制，離線或無 GPS 時退回「未知地點」。
+   每秒最多 1 次請求的限制。沒有 GPS 時改從原資料夾名稱解析地點；兩者都沒有時地點留白，
+   資料夾名稱為「年-月」（不加任何「未知」字樣）。
 2. （可選）將保留的照片重新命名為 YYYYMMDD_HHMMSS.ext（同一秒的連拍加 _01、_02）。
+   日期只有年月（或年月＋序號）時改用 YYYYMM_序號.ext；完全沒有日期來源的照片保留原檔名。
+   日期優先順序：EXIF → 檔名完整日期 → 檔名年月（＋序號）→ 資料夾名稱的年月／年 → 檔案修改時間（可關閉）。
+   絕不使用當下時間；完全沒有日期來源的照片規劃移入 <根目錄>/未知日期/。
 3. 以 imagehash 感知雜湊（預設 phash）找出完全相同或相似的重複照片；每組保留最佳的一張
    （解析度最高 → 檔案最大 → 檔名最早），其餘規劃移入 <根目錄>/待刪/<年份>/。
 4. 分年處理：可先掃描年份，再選擇單一年份處理，或選擇「全部年份（依序分年）」。
@@ -73,7 +77,9 @@ Image.MAX_IMAGE_PIXELS = None
 # ---------------------------------------------------------------------------
 APP_NAME = "照片整理工具"
 PENDING_DIR_NAME = "待刪"          # 重複照片的目的地資料夾名稱
-UNKNOWN_LOCATION = "未知地點"
+UNKNOWN_LOCATION = "未知地點"   # 僅用於辨識舊版地理編碼快取中的值，不會寫入資料夾名稱
+UNKNOWN_DATE_DIR_NAME = "未知日期"  # 完全沒有日期來源的照片集中放置處
+UNKNOWN_DATE_LABEL = "未知日期"
 ALL_YEARS_LABEL = "全部年份（依序分年）"
 DEFAULT_THRESHOLD = 5
 CACHE_FILENAME = ".photo_organizer_geocache.json"
@@ -106,8 +112,8 @@ class PhotoInfo:
 
     path: Path
     folder: Path
-    dt: datetime
-    date_source: str          # exif / mtime / filename / now
+    dt: Optional[datetime]
+    date_source: str          # exif / filename / filename_ym / folder / mtime / unknown
     gps: Optional[tuple]      # (緯度, 經度) 或 None
     width: int = 0
     height: int = 0
@@ -115,14 +121,30 @@ class PhotoInfo:
     location: Optional[str] = None
     phash: object = None
     error: Optional[str] = None
+    date_precision: str = "time"   # time / day / month / year / unknown
+    seq: Optional[int] = None      # 檔名「年月＋序號」中的序號
+    root: Optional[Path] = None    # 掃描時的根目錄（用於資料夾日期與未知日期的相對路徑）
 
     @property
-    def year(self) -> int:
+    def year(self):
+        if self.dt is None:
+            return None
         return self.dt.year
 
     @property
     def year_month(self) -> str:
+        if self.dt is None:
+            return UNKNOWN_DATE_LABEL
+        if self.date_precision == "year":
+            return f"{self.dt.year:04d}"
         return f"{self.dt.year:04d}-{self.dt.month:02d}"
+
+    @property
+    def bucket(self):
+        """分年處理用的歸屬：年份整數，或完全無日期時的「未知日期」。"""
+        if self.dt is None:
+            return UNKNOWN_DATE_LABEL
+        return self.dt.year
 
     @property
     def pixels(self) -> int:
@@ -159,6 +181,14 @@ class DuplicateMove:
 
 
 @dataclass
+class UnknownDateMove:
+    """完全沒有日期來源的照片：保留原檔名，移到 <根目錄>/未知日期/。"""
+
+    src: Path
+    dst: Path
+
+
+@dataclass
 class FileRename:
     """單張照片重新命名計畫（在原資料夾內改名）。"""
 
@@ -190,6 +220,9 @@ class Plan:
     folders_by_year: dict = field(default_factory=dict)  # year -> count
     warnings: list = field(default_factory=list)
     created_at: datetime = field(default_factory=datetime.now)
+    unknown_moves: list = field(default_factory=list)   # list[UnknownDateMove]
+    include_unknown: bool = False
+    use_mtime_fallback: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -212,7 +245,13 @@ def _parse_exif_datetime(value) -> Optional[datetime]:
         return None
     for fmt in _EXIF_DATE_FORMATS:
         try:
-            dt = datetime.strptime(text[: len(datetime.now().strftime(fmt))], fmt)
+            sample = {
+                "%Y:%m:%d %H:%M:%S": "0000:00:00 00:00:00",
+                "%Y-%m-%d %H:%M:%S": "0000-00-00 00:00:00",
+                "%Y:%m:%d": "0000:00:00",
+                "%Y-%m-%d": "0000-00-00",
+            }[fmt]
+            dt = datetime.strptime(text[: len(sample)], fmt)
             if 1900 <= dt.year <= 2100:
                 return dt
         except ValueError:
@@ -307,6 +346,30 @@ _FN_COMPACT_DATETIME = re.compile(
 _FN_SEP_DATE = re.compile(r"(?<!\d)(\d{4})[-._](\d{2})[-._](\d{2})(?!\d)")
 _FN_COMPACT_DATE = re.compile(r"(?<!\d)(\d{4})(\d{2})(\d{2})(?!\d)")
 
+# 年月＋序號 / 只有年月
+# 2023年12月_001、2023年8月
+_FN_CN_YM = re.compile(r"(?<!\d)(\d{4})\s*年\s*(\d{1,2})\s*月(?:\s*[-_. ]\s*|\s*)(\d{1,4})?(?!\d)")
+# 2023-12-001、2023-12-35、2023.12.001、2023_12_015
+_FN_SEP_YM_SEQ = re.compile(r"(?<!\d)(\d{4})[-._](\d{1,2})[-._ ](\d{1,4})(?!\d)")
+# 202312-001、202312_015、202312 01
+_FN_COMPACT_YM_SEQ = re.compile(r"(?<!\d)(\d{4})(\d{2})[-_ ](\d{1,4})(?!\d)")
+# 只有年月：2023-12、2023.12、2023_12、202312
+_FN_SEP_YM = re.compile(r"(?<!\d)(\d{4})[-._](\d{1,2})(?!\d)")
+_FN_COMPACT_YM = re.compile(r"(?<!\d)(\d{4})(\d{2})(?!\d)")
+
+# 資料夾：月資料夾 12月、8月
+_FOLDER_MONTH_ONLY = re.compile(r"^\s*(\d{1,2})\s*月\s*$")
+_FOLDER_YEAR_ONLY = re.compile(r"(?<!\d)((?:19|20)\d{2})(?:\s*年)?(?!\d)")
+
+
+@dataclass
+class DateGuess:
+    """從檔名或資料夾名稱解析出的日期。"""
+
+    dt: datetime
+    precision: str            # time / day / month / year
+    seq: Optional[int] = None
+
 
 def _valid_filename_datetime(y, mo, d, hh=0, mm=0, ss=0) -> Optional[datetime]:
     try:
@@ -318,31 +381,246 @@ def _valid_filename_datetime(y, mo, d, hh=0, mm=0, ss=0) -> Optional[datetime]:
         return None
 
 
-def parse_datetime_from_filename(name) -> Optional[datetime]:
+def _valid_year_month(y, mo) -> Optional[datetime]:
+    try:
+        y, mo = int(y), int(mo)
+        if not (FILENAME_YEAR_MIN <= y <= FILENAME_YEAR_MAX) or not (1 <= mo <= 12):
+            return None
+        return datetime(y, mo, 1)
+    except (TypeError, ValueError):
+        return None
+
+
+def _valid_year(y) -> Optional[datetime]:
+    try:
+        y = int(y)
+        if not (FILENAME_YEAR_MIN <= y <= FILENAME_YEAR_MAX):
+            return None
+        return datetime(y, 1, 1)
+    except (TypeError, ValueError):
+        return None
+
+
+def _stem_of(name) -> str:
+    stem = Path(str(name)).name
+    base, ext = os.path.splitext(stem)
+    # 只有看起來像副檔名（字母開頭）才去掉，避免把資料夾「2023.08」的「.08」當成副檔名
+    if ext and ext[1:2].isalpha():
+        return base
+    return stem
+
+
+def parse_full_datetime_from_filename(name) -> Optional[DateGuess]:
     """
-    從原始檔名擷取日期時間；找不到合理日期時回傳 None。
+    從原始檔名擷取完整日期（含日）。找不到時回傳 None。
 
     支援：
     * YYYYMMDD[_ -]HHMMSS（後面可接毫秒，例如 20260301_131216599_iOS）
     * YYYY[-._]MM[-._]DD 加時間（例如 2023-05-10 14.20.30、Screen Shot 2024-03-01 at 14.20.30）
     * 只有日期 YYYYMMDD 或 YYYY[-._]MM[-._]DD（時間視為 00:00:00）
-    數字前後不可緊接其他數字，避免把任意長數字誤判為日期；年份須在 1990–2099，且日期時間須合法。
     """
-    stem = Path(str(name)).name
-    stem = os.path.splitext(stem)[0]
-    # 先找「日期 + 時間」
+    stem = _stem_of(name)
     for rx in (_FN_SEP_DATETIME, _FN_COMPACT_DATETIME):
         for m in rx.finditer(stem):
             dt = _valid_filename_datetime(*m.groups())
             if dt is not None:
-                return dt
-    # 再找只有日期的
+                return DateGuess(dt, "time")
     for rx in (_FN_SEP_DATE, _FN_COMPACT_DATE):
         for m in rx.finditer(stem):
             dt = _valid_filename_datetime(*m.groups())
             if dt is not None:
-                return dt
+                return DateGuess(dt, "day")
     return None
+
+
+def parse_year_month_from_filename(name) -> Optional[DateGuess]:
+    """
+    從檔名擷取「年月」或「年月＋序號」。
+
+    支援：202312-001、202312_015、202312 01、2023-12-001、2023-12-35、
+    2023.12.001、2023年12月_001、2023年12月、2023-12、202312。
+    若第三段是合法的「日」（1–31 且不超過 2 位），視為完整日期，不在此處理。
+    """
+    stem = _stem_of(name)
+
+    def seq_of(text) -> Optional[int]:
+        if text is None or text == "":
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            return None
+
+    m = _FN_CN_YM.search(stem)
+    if m:
+        dt = _valid_year_month(m.group(1), m.group(2))
+        if dt is not None:
+            # 「2023年12月3日」屬於完整日期，交給完整日期解析；這裡若後面是「日」則略過
+            tail = stem[m.end():]
+            if not tail.startswith("日") and not (m.group(3) and stem[m.end(3):m.end(3) + 1] == "日"):
+                return DateGuess(dt, "month", seq_of(m.group(3)))
+
+    for m in _FN_SEP_YM_SEQ.finditer(stem):
+        y, mo, third = m.group(1), m.group(2), m.group(3)
+        dt = _valid_year_month(y, mo)
+        if dt is None:
+            continue
+        # 兩位數且為合法日期 → 是「日」，不是序號
+        if len(third) <= 2 and 1 <= int(third) <= 31:
+            day_ok = _valid_filename_datetime(y, mo, third)
+            if day_ok is not None:
+                continue
+        return DateGuess(dt, "month", seq_of(third))
+
+    for m in _FN_COMPACT_YM_SEQ.finditer(stem):
+        dt = _valid_year_month(m.group(1), m.group(2))
+        if dt is not None:
+            return DateGuess(dt, "month", seq_of(m.group(3)))
+
+    for rx in (_FN_SEP_YM, _FN_COMPACT_YM):
+        for m in rx.finditer(stem):
+            dt = _valid_year_month(m.group(1), m.group(2))
+            if dt is not None:
+                return DateGuess(dt, "month", None)
+    return None
+
+
+def parse_datetime_from_filename(name) -> Optional[datetime]:
+    """相容舊介面：回傳檔名中的日期時間（完整日期優先，其次年月）。"""
+    g = parse_full_datetime_from_filename(name)
+    if g is None:
+        g = parse_year_month_from_filename(name)
+    return None if g is None else g.dt
+
+
+def parse_date_from_folder_name(name: str) -> Optional[DateGuess]:
+    """
+    從資料夾名稱解析日期。
+    支援 YYYY-MM-DD、YYYY-MM、YYYYMM、YYYY.MM、YYYY_MM、YYYY年MM月、YYYY年M月，以及只有年的 YYYY。
+    """
+    if not name:
+        return None
+    text = str(name)
+    full = parse_full_datetime_from_filename(text)
+    if full is not None:
+        return full
+    ym = parse_year_month_from_filename(text)
+    if ym is not None:
+        # 資料夾名稱中的序號沒有意義
+        return DateGuess(ym.dt, "month", None)
+    m = _FOLDER_YEAR_ONLY.search(text)
+    if m:
+        dt = _valid_year(m.group(1))
+        if dt is not None:
+            return DateGuess(dt, "year", None)
+    return None
+
+
+def _is_within(path: Path, root: Optional[Path]) -> bool:
+    if root is None:
+        return True
+    try:
+        path.resolve().relative_to(Path(root).resolve())
+        return True
+    except Exception:
+        return False
+
+
+def folder_date_for(path: Path, root: Optional[Path] = None) -> Optional[DateGuess]:
+    """
+    從照片所在資料夾（path.parent）解析日期。
+    若該資料夾只有年份，或本身是「12月」這類月份資料夾，再參考上一層資料夾。
+    不會讀取根目錄以外的資料夾名稱。
+    """
+    parent = path.parent
+    if parent.name == UNKNOWN_DATE_DIR_NAME:
+        return None
+    guess = parse_date_from_folder_name(parent.name)
+    month_only = None
+    mm = _FOLDER_MONTH_ONLY.match(parent.name or "")
+    if mm and 1 <= int(mm.group(1)) <= 12:
+        month_only = int(mm.group(1))
+
+    grand = parent.parent
+    grand_ok = grand != parent and _is_within(grand, root) and (root is None or grand.resolve() != Path(root).resolve() or True)
+    # 上一層若就是根目錄，仍可使用根目錄名稱中的年份（例如根目錄叫 2023）
+    if grand == parent:
+        grand_ok = False
+
+    if month_only is not None and grand_ok:
+        up = parse_date_from_folder_name(grand.name)
+        if up is not None:
+            dt = _valid_year_month(up.dt.year, month_only)
+            if dt is not None:
+                return DateGuess(dt, "month", None)
+        return None
+
+    if guess is not None and guess.precision != "year":
+        return guess
+
+    if grand_ok:
+        up = parse_date_from_folder_name(grand.name)
+        if up is not None:
+            if guess is not None and guess.precision == "year":
+                # 本層只有年：若上一層同年且更精確，採用上一層
+                if up.dt.year == guess.dt.year and up.precision != "year":
+                    return DateGuess(up.dt, up.precision, None)
+                return guess
+            if guess is None:
+                return DateGuess(up.dt, up.precision, None)
+    return guess
+
+
+_GENERIC_FOLDER_NAMES = {
+    "dcim", "camera", "pictures", "picture", "photos", "photo", "images", "image",
+    "img", "download", "downloads", "screenshots", "screenshot",
+    "照片", "相片", "圖片", "相簿", "下載", "截圖", "新建資料夾", "未命名", "未命名資料夾",
+}
+
+
+def location_from_folder_name(name: str) -> str:
+    """去掉資料夾名稱中的日期與分隔符號，剩下的當作地點；純日期或空字串則回傳空字串。"""
+    if not name:
+        return ""
+    text = str(name)
+    patterns = [
+        r"(?<!\d)\d{4}\s*年\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*日)?",
+        r"(?<!\d)\d{4}\s*年",
+        r"(?<!\d)\d{4}[-._]\d{1,2}[-._]\d{1,4}",
+        r"(?<!\d)\d{6,8}(?:[-_ ]\d{1,4})?",
+        r"(?<!\d)\d{4}[-._]\d{1,2}",
+        r"(?<!\d)(?:19|20)\d{2}(?!\d)",
+        r"(?<!\d)\d{1,2}\s*月",
+    ]
+    for pat in patterns:
+        text = re.sub(pat, " ", text)
+    text = re.sub(r"[\s\-_.／/、，,]+", "", text)
+    text = text.strip()
+    if not text or text.isdigit():
+        return ""
+    if text.casefold() in _GENERIC_FOLDER_NAMES or text in (PENDING_DIR_NAME, UNKNOWN_DATE_DIR_NAME):
+        return ""
+    return sanitize_name(text)
+
+
+def location_from_folders(folder: Path, root: Optional[Path] = None) -> str:
+    """從照片所在資料夾往上找地點名稱，最多到根目錄（不含根目錄本身，避免用到照片庫名稱）。"""
+    cur = folder
+    root_resolved = Path(root).resolve() if root is not None else None
+    while True:
+        if root_resolved is not None and cur.resolve() == root_resolved:
+            break
+        if cur.name == UNKNOWN_DATE_DIR_NAME:
+            break
+        loc = location_from_folder_name(cur.name)
+        if loc:
+            return loc
+        if cur.parent == cur:
+            break
+        if root_resolved is None:
+            break
+        cur = cur.parent
+    return ""
 
 
 def _read_mtime(path: Path) -> tuple:
@@ -360,12 +638,22 @@ def _read_mtime(path: Path) -> tuple:
         return None, size
 
 
-def read_photo_metadata(path: Path) -> PhotoInfo:
-    """讀取單張照片的日期、GPS、尺寸與檔案大小。"""
-    mtime, size = _read_mtime(path)
+def read_photo_metadata(path: Path, use_mtime_fallback: bool = True, root: Optional[Path] = None) -> PhotoInfo:
+    """
+    讀取單張照片的日期、GPS、尺寸與檔案大小。
 
-    # 先暫以修改時間填入，稍後依優先順序決定最終日期
-    info = PhotoInfo(path=path, folder=path.parent, dt=mtime or datetime.now(), date_source="mtime", gps=None, size=size)
+    日期優先順序（絕不使用當下時間）：
+    1. EXIF：DateTimeOriginal → DateTimeDigitized → DateTime
+    2. 檔名中的完整日期／日期時間
+    3. 檔名中的年月或年月＋序號
+    4. 資料夾名稱中的年月或年
+    5. 檔案修改時間（use_mtime_fallback=True 且 st_mtime > 0）
+    6. 都沒有：dt=None，date_source="unknown"
+    """
+    path = Path(path)
+    mtime, size = _read_mtime(path)
+    info = PhotoInfo(path=path, folder=path.parent, dt=None, date_source="unknown", gps=None, size=size,
+                     date_precision="unknown", root=Path(root) if root is not None else None)
     try:
         with Image.open(path) as img:
             info.width, info.height = img.size
@@ -380,7 +668,6 @@ def read_photo_metadata(path: Path) -> PhotoInfo:
                 gps_ifd = exif.get_ifd(ExifTags.IFD.GPSInfo) or {}
             except Exception:
                 gps_ifd = {}
-            # 日期優先順序：DateTimeOriginal → DateTimeDigitized → DateTime → 檔案修改時間 → 檔名日期 → 現在時間
             candidates = [
                 exif_ifd.get(ExifTags.Base.DateTimeOriginal),
                 exif_ifd.get(ExifTags.Base.DateTimeDigitized),
@@ -392,24 +679,36 @@ def read_photo_metadata(path: Path) -> PhotoInfo:
                 if dt is not None:
                     info.dt = dt
                     info.date_source = "exif"
+                    info.date_precision = "time"
                     break
             info.gps = extract_gps(dict(gps_ifd) if gps_ifd else {})
     except Exception as exc:  # 無法開啟的檔案：仍依下列順序決定日期，但不參與雜湊比對
         info.error = f"{type(exc).__name__}: {exc}"
 
-    # 沒有 EXIF 日期時：原檔案修改時間 → 原檔名中的日期 → 現在時間
     if info.date_source != "exif":
-        if mtime is not None:
-            info.dt = mtime
-            info.date_source = "mtime"
+        full = parse_full_datetime_from_filename(path.name)
+        ym = None if full is not None else parse_year_month_from_filename(path.name)
+        folder_guess = folder_date_for(path, root)
+        chosen = None
+        source = "unknown"
+        if full is not None:
+            chosen, source = full, "filename"
+        elif ym is not None:
+            chosen, source = ym, "filename_ym"
+        elif folder_guess is not None:
+            chosen, source = folder_guess, "folder"
+        elif use_mtime_fallback and mtime is not None:
+            chosen, source = DateGuess(mtime, "time"), "mtime"
+        if chosen is not None:
+            info.dt = chosen.dt
+            info.date_source = source
+            info.date_precision = chosen.precision
+            info.seq = chosen.seq
         else:
-            fn_dt = parse_datetime_from_filename(path.name)
-            if fn_dt is not None:
-                info.dt = fn_dt
-                info.date_source = "filename"
-            else:
-                info.dt = datetime.now()
-                info.date_source = "now"
+            info.dt = None
+            info.date_source = "unknown"
+            info.date_precision = "unknown"
+            info.seq = None
     return info
 
 
@@ -420,7 +719,7 @@ class Geocoder:
     """
     以 Nominatim 將 GPS 座標轉為繁體中文地點名稱。
 
-    * enabled=False 時完全不連網，直接回傳「未知地點」。
+    * enabled=False 時完全不連網，地點回傳空字串。
     * 快取以四捨五入到小數第 3 位（約 100 公尺）的座標為鍵。
     * 快取預設只放在記憶體；只有在執行計畫時才寫入 JSON 檔，確保預覽模式不會寫入任何檔案。
     * 兩次線上請求之間至少間隔 min_interval 秒（預設 1 秒）。
@@ -497,19 +796,22 @@ class Geocoder:
         return name or None
 
     def locate(self, gps: Optional[tuple]) -> str:
-        """回傳地點名稱；無 GPS、停用或失敗時回傳「未知地點」。"""
+        """回傳地點名稱；無 GPS、停用或失敗時回傳空字串（不使用「未知地點」）。"""
         if not gps:
-            return UNKNOWN_LOCATION
+            return ""
         lat, lon = gps
         key = self._key(lat, lon)
         if key in self.cache:
+            cached = self.cache[key]
+            if cached == UNKNOWN_LOCATION:
+                return ""
             self.stats["cache"] += 1
-            return self.cache[key]
+            return cached
         if key in self.memory_only:
-            return self.memory_only[key]
+            return ""
         if not self.enabled or self.online_failed:
             self.stats["skipped"] += 1
-            return UNKNOWN_LOCATION
+            return ""
         lookup = self._lookup or self._nominatim_lookup
         try:
             name = lookup(lat, lon)
@@ -517,19 +819,20 @@ class Geocoder:
         except ImportError:
             self.online_failed = True
             self.stats["failed"] += 1
-            return UNKNOWN_LOCATION
+            return ""
         except Exception:
             # 離線、逾時或服務錯誤：本次之後不再連網，避免每張照片都等待逾時
             self.online_failed = True
             self.stats["failed"] += 1
-            return UNKNOWN_LOCATION
-        if name:
-            name = sanitize_name(name) or UNKNOWN_LOCATION
-            self.cache[key] = name
-            self.dirty = True
-            return name
-        self.memory_only[key] = UNKNOWN_LOCATION
-        return UNKNOWN_LOCATION
+            return ""
+        if name and name != UNKNOWN_LOCATION:
+            name = sanitize_name(name)
+            if name and name != UNKNOWN_LOCATION:
+                self.cache[key] = name
+                self.dirty = True
+                return name
+        self.memory_only[key] = ""
+        return ""
 
 
 def concise_location_name(address: dict) -> str:
@@ -608,25 +911,32 @@ def _is_pending_dir(name: str) -> bool:
     return name == PENDING_DIR_NAME
 
 
+def _skip_scan_dir(name: str) -> bool:
+    """掃描時略過的資料夾：「待刪」、「未知日期」與隱藏資料夾。"""
+    return name == PENDING_DIR_NAME or name == UNKNOWN_DATE_DIR_NAME or name.startswith(".")
+
+
 def iter_photo_files(root: Path) -> Iterable[Path]:
-    """走訪根目錄下所有照片檔，略過「待刪」資料夾與隱藏資料夾。"""
+    """走訪根目錄下所有照片檔，略過「待刪」、「未知日期」與隱藏資料夾。"""
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if not _is_pending_dir(d) and not d.startswith("."))
+        dirnames[:] = sorted(d for d in dirnames if not _skip_scan_dir(d))
         for fn in sorted(filenames):
             p = Path(dirpath) / fn
             if is_image_file(p) and not fn.startswith("."):
                 yield p
 
 
-def scan_photos(root: Path, progress: ProgressCB = None, cancel: Optional[threading.Event] = None) -> list:
+def scan_photos(root: Path, progress: ProgressCB = None, cancel: Optional[threading.Event] = None,
+                use_mtime_fallback: bool = True) -> list:
     """讀取根目錄下所有照片的中繼資料。"""
+    root = Path(root)
     files = list(iter_photo_files(root))
     photos = []
     total = len(files)
     for i, p in enumerate(files, 1):
         if cancel is not None and cancel.is_set():
             raise InterruptedError("已取消")
-        photos.append(read_photo_metadata(p))
+        photos.append(read_photo_metadata(p, use_mtime_fallback=use_mtime_fallback, root=root))
         if progress and (i % 20 == 0 or i == total):
             progress("讀取照片資訊", i, total)
     return photos
@@ -637,17 +947,19 @@ _YEAR_IN_NAME = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
 
 def scan_years(root: Path, photos: Optional[list] = None) -> list:
     """
-    列出根目錄中可用的年份：來自照片的拍攝日期（EXIF 或修改時間），
+    列出根目錄中可用的年份：來自照片的日期，
     以及資料夾名稱中出現的年份（例如「2023旅遊」）。
+    完全沒有日期來源的照片不計入年份（它們歸在「未知日期」）。
     """
     root = Path(root)
     years = set()
     if photos is None:
         photos = scan_photos(root)
     for ph in photos:
-        years.add(ph.year)
+        if ph.year is not None:
+            years.add(ph.year)
     for dirpath, dirnames, _ in os.walk(root):
-        dirnames[:] = [d for d in dirnames if not _is_pending_dir(d) and not d.startswith(".")]
+        dirnames[:] = [d for d in dirnames if not _skip_scan_dir(d)]
         for d in dirnames:
             for m in _YEAR_IN_NAME.finditer(d):
                 years.add(int(m.group(1)))
@@ -662,9 +974,12 @@ def photo_folders(photos: list) -> dict:
     return dict(groups)
 
 
-def folder_year(folder_photos: list) -> int:
-    """資料夾的代表年份：取出現次數最多的「年-月」所屬年份（同分取較早者）。"""
-    return int(representative_year_month(folder_photos)[:4])
+def folder_year(folder_photos: list):
+    """資料夾的代表年份：取出現次數最多的「年-月」所屬年份（同分取較早者）。全部無日期時回傳 None。"""
+    dated = [p for p in folder_photos if p.dt is not None]
+    if not dated:
+        return None
+    return int(representative_year_month(dated)[:4])
 
 
 def _most_common_stable(values: list):
@@ -675,18 +990,28 @@ def _most_common_stable(values: list):
 
 
 def representative_year_month(folder_photos: list) -> str:
-    return _most_common_stable([p.year_month for p in folder_photos])
+    dated = [p.year_month for p in folder_photos if p.dt is not None]
+    if not dated:
+        return UNKNOWN_DATE_LABEL
+    return _most_common_stable(dated)
 
 
 def representative_location(folder_photos: list) -> str:
     """
-    資料夾的代表地點：取出現次數最多的地點；若「未知地點」與其他地點同分，優先選有名稱的地點。
+    資料夾的代表地點：取出現次數最多的非空白地點；全部空白則回傳空字串。
     """
-    counts = Counter(p.location or UNKNOWN_LOCATION for p in folder_photos)
-    best = max(counts.values())
-    top = sorted(v for v, c in counts.items() if c == best)
-    known = [v for v in top if v != UNKNOWN_LOCATION]
-    return known[0] if known else top[0]
+    known_vals = [p.location for p in folder_photos if p.location and p.location != UNKNOWN_LOCATION]
+    if not known_vals:
+        return ""
+    return _most_common_stable(known_vals)
+
+
+def folder_target_name(ym: str, loc: str) -> str:
+    """組合資料夾名稱：有地點為「年-月-地點」或「年-地點」；沒有地點則只有「年-月」或「年」，不加尾端連字號。"""
+    loc = (loc or "").strip()
+    if loc and loc != UNKNOWN_LOCATION:
+        return f"{ym}-{loc}"
+    return ym
 
 
 # ---------------------------------------------------------------------------
@@ -776,6 +1101,25 @@ def choose_best(group: list) -> PhotoInfo:
 # ---------------------------------------------------------------------------
 # 產生計畫
 # ---------------------------------------------------------------------------
+def _split_year_selection(years):
+    """把年份選擇拆成 (年份清單或 None 表示全部, 是否只處理未知日期)。"""
+    if years is None:
+        return None, False
+    if isinstance(years, str):
+        years = [years]
+    only_unknown = False
+    nums = []
+    saw_unknown = False
+    for y in years:
+        if str(y) == UNKNOWN_DATE_LABEL or str(y).lower() == "unknown":
+            saw_unknown = True
+        else:
+            nums.append(int(y))
+    if saw_unknown and not nums:
+        only_unknown = True
+    return nums, only_unknown
+
+
 def build_plan(
     root: Path,
     years: Optional[list] = None,
@@ -786,11 +1130,13 @@ def build_plan(
     cancel: Optional[threading.Event] = None,
     photos: Optional[list] = None,
     rename_files: bool = False,
+    use_mtime_fallback: bool = True,
 ) -> Plan:
     """
     產生整理計畫（唯讀，不會修改任何檔案）。
 
-    years=None 代表全部年份（依序分年）。
+    years=None 代表全部年份（依序分年），並包含「未知日期」。
+    years=["未知日期"] 只處理完全沒有日期來源的照片。
     """
     root = Path(root).expanduser().resolve()
     if not root.is_dir():
@@ -799,59 +1145,84 @@ def build_plan(
         raise ValueError("相似度門檻不可為負數")
 
     if photos is None:
-        photos = scan_photos(root, progress, cancel)
+        photos = scan_photos(root, progress, cancel, use_mtime_fallback=use_mtime_fallback)
     if geocoder is None:
         geocoder = Geocoder(enabled=geocode, cache_path=root / CACHE_FILENAME)
     geocoder.enabled = geocode
 
-    # 反向地理編碼
+    # 地點：GPS 反查 → 原資料夾名稱 → 留白
     gps_photos = [p for p in photos if p.gps]
     for i, p in enumerate(photos, 1):
         if cancel is not None and cancel.is_set():
             raise InterruptedError("已取消")
-        if p.location is None:
-            p.location = geocoder.locate(p.gps) if p.gps else UNKNOWN_LOCATION
+        gps_name = ""
+        if p.gps:
+            gps_name = geocoder.locate(p.gps) or ""
+            if gps_name == UNKNOWN_LOCATION:
+                gps_name = ""
+        if gps_name:
+            p.location = gps_name
+        else:
+            p.location = location_from_folders(p.folder, root)
         if progress and gps_photos and (i % 5 == 0 or i == len(photos)):
             progress("查詢地點" if geocode else "整理地點", i, len(photos))
 
     folders = photo_folders(photos)
-    # 根目錄本身不重新命名；「待刪」已在掃描時排除
+    # 根目錄本身不重新命名；「待刪」與「未知日期」已在掃描時排除
     folder_years = {f: folder_year(ps) for f, ps in folders.items()}
 
-    all_years = sorted(set(folder_years.values()) | {p.year for p in photos})
+    all_years = sorted({y for y in folder_years.values() if y is not None} | {p.year for p in photos if p.year is not None})
+    selected, only_unknown = _split_year_selection(years)
     if years is None:
         target_years = all_years
+        include_unknown = True
         label = ALL_YEARS_LABEL
+    elif only_unknown:
+        target_years = []
+        include_unknown = True
+        label = UNKNOWN_DATE_LABEL
     else:
-        target_years = sorted(set(int(y) for y in years))
+        target_years = sorted(set(selected))
+        include_unknown = False
         label = "、".join(str(y) for y in target_years)
 
     plan = Plan(root=root, years=target_years, year_label=label, threshold=threshold, geocode_enabled=geocode,
-                rename_files=rename_files)
+                rename_files=rename_files, include_unknown=include_unknown, use_mtime_fallback=use_mtime_fallback)
     for p in photos:
         if p.error:
             plan.warnings.append(f"無法完整讀取：{p.path}（{p.error}）")
     if geocode and geocoder.online_failed:
-        plan.warnings.append("線上地點查詢失敗（可能離線或服務無法使用），相關照片以「未知地點」處理。")
+        plan.warnings.append("線上地點查詢失敗（可能離線或服務無法使用），相關照片改從資料夾名稱判斷地點，仍無法判斷時地點留白。")
     if not geocode:
-        plan.warnings.append("已停用線上地點查詢：只有快取中已有的座標能取得地點，其餘為「未知地點」。")
+        plan.warnings.append("已停用線上地點查詢：只有快取中已有的座標能取得地點，其餘改從資料夾名稱判斷，仍無法判斷時地點留白。")
+    unknown_photos = [p for p in photos if p.dt is None]
+    if unknown_photos and not include_unknown:
+        plan.warnings.append(
+            f"有 {len(unknown_photos)} 張照片沒有任何日期來源，未列入本次年份。"
+            f"請在年份選擇「{UNKNOWN_DATE_LABEL}」或「{ALL_YEARS_LABEL}」來規劃將它們移到「{UNKNOWN_DATE_DIR_NAME}」。"
+        )
 
     # ----- 資料夾重新命名 -----
-    # 先計算所有資料夾的目標名稱（包含非本次年份的資料夾，以便正確判斷名稱衝突）
     desired = {}
     for f, ps in folders.items():
         if f == root:
             continue
+        if folder_years[f] is None:
+            continue  # 資料夾內照片全部沒有日期：不依日期重新命名
+        if f.name in (PENDING_DIR_NAME, UNKNOWN_DATE_DIR_NAME):
+            continue
         ym = representative_year_month(ps)
-        loc = sanitize_name(representative_location(ps)) or UNKNOWN_LOCATION
-        desired[f] = (f"{ym}-{loc}", ym, loc)
+        loc = sanitize_name(representative_location(ps))
+        if loc == UNKNOWN_LOCATION:
+            loc = ""
+        desired[f] = (folder_target_name(ym, loc), ym, loc)
 
     renames_by_parent = defaultdict(list)
     for f in desired:
         if folder_years[f] in target_years:
             renames_by_parent[f.parent].append(f)
 
-    final_names = {}  # 資料夾 -> 最終名稱（本次會改名者）
+    final_names = {}
     for parent, flist in renames_by_parent.items():
         flist.sort(key=lambda x: x.name)
         try:
@@ -859,7 +1230,6 @@ def build_plan(
         except OSError:
             existing = set()
         moving = set(flist)
-        # 不會被移走的名稱：其他檔案／資料夾，以及本次不改名的資料夾
         occupied = {_norm(n) for n in existing if (parent / n) not in moving}
         for f in flist:
             base = desired[f][0]
@@ -883,6 +1253,8 @@ def build_plan(
             if f == root:
                 plan.unchanged_folders.append((f, "根目錄本身不重新命名", year))
                 continue
+            if f not in desired:
+                continue
             new_name, ym, loc = desired[f]
             final = final_names.get(f, new_name)
             if final == f.name:
@@ -895,9 +1267,10 @@ def build_plan(
     # ----- 重複照片 -----
     taken_dest = set()
     group_counter = 0
-    for year in target_years:
-        year_photos = [p for p in photos if p.year == year]
-        groups = find_duplicate_groups(year_photos, threshold, progress, cancel)
+
+    def plan_duplicates(bucket_photos, bucket):
+        nonlocal group_counter
+        groups = find_duplicate_groups(bucket_photos, threshold, progress, cancel)
         for group, members, dist in groups:
             group_counter += 1
             best = choose_best(group)
@@ -907,16 +1280,36 @@ def build_plan(
                     continue
                 d = dist.get((min(idx, keep_idx), max(idx, keep_idx)))
                 if d is None:
-                    # 透過其他照片間接相連：取與群組中任一張的最小距離
                     ds = [v for (a, b), v in dist.items() if idx in (a, b)]
                     d = min(ds) if ds else -1
-                dest_dir = root / PENDING_DIR_NAME / str(year)
+                dest_dir = root / PENDING_DIR_NAME / str(bucket)
                 dst = unique_destination(dest_dir, p.path.name, taken_dest)
-                plan.moves.append(DuplicateMove(src=p.path, dst=dst, keep=best.path, year=year,
+                plan.moves.append(DuplicateMove(src=p.path, dst=dst, keep=best.path, year=bucket,
                                                 distance=d, group_id=group_counter))
-    # ----- 照片重新命名（YYYYMMDD_HHMMSS.ext） -----
+
+    for year in target_years:
+        plan_duplicates([p for p in photos if p.year == year], year)
+    if include_unknown:
+        plan_duplicates(unknown_photos, UNKNOWN_DATE_LABEL)
+
+    # ----- 未知日期：保留原檔名，移到 <根目錄>/未知日期/ -----
+    if include_unknown:
+        moved_dup = {m.src for m in plan.moves}
+        taken_unknown = set()
+        for p in sorted(unknown_photos, key=lambda x: str(x.path)):
+            if p.path in moved_dup:
+                continue
+            try:
+                rel_parent = p.path.parent.resolve().relative_to(root)
+            except ValueError:
+                rel_parent = Path(".")
+            dest_dir = root / UNKNOWN_DATE_DIR_NAME / rel_parent
+            dst = unique_destination(dest_dir, p.path.name, taken_unknown)
+            plan.unknown_moves.append(UnknownDateMove(src=p.path, dst=dst))
+
+    # ----- 照片重新命名 -----
     if rename_files:
-        moved_srcs = {m.src for m in plan.moves}
+        moved_srcs = {m.src for m in plan.moves} | {m.src for m in plan.unknown_moves}
         plan.file_renames = plan_file_renames(photos, moved_srcs, set(target_years))
 
     plan._geocoder = geocoder  # 供執行時儲存快取
@@ -930,11 +1323,15 @@ def _split_ext_lower(name: str) -> tuple:
 
 def plan_file_renames(photos: list, moved_srcs: set, target_years: set) -> list:
     """
-    規劃保留照片的重新命名：YYYYMMDD_HHMMSS.<小寫副檔名>。
+    規劃保留照片的重新命名。
 
-    * 只處理本次年份的照片；要移到「待刪」的重複照片不改名（移過去時保留原檔名，方便追溯）。
+    * 有完整日期（EXIF、檔名完整日期、修改時間）：YYYYMMDD_HHMMSS.<小寫副檔名>。
+    * 只有年月（檔名年月＋序號，或資料夾年月）：YYYYMM_序號.<小寫副檔名>，保留原本序號；沒有序號則依原檔名順序編號。
+    * 只有年份：YYYY_序號.<小寫副檔名>。
+    * 完全沒有日期（dt is None）：不重新命名，保留原檔名。
+    * 只處理本次年份的照片；要移到「待刪」或「未知日期」的照片不改名。
     * 同一資料夾中同一秒（且副檔名相同）有多張保留照片時（例如連拍），依原檔名排序加上 _01、_02 …
-    * 目標名稱已被「不會被改名或移走」的檔案占用時，改用下一個可用的 _NN 後綴。
+    * 目標名稱已被占用時，改用下一個可用的後綴。
     * 已經是目標名稱的照片不列入計畫（不變更）。
     """
     result = []
@@ -944,13 +1341,11 @@ def plan_file_renames(photos: list, moved_srcs: set, target_years: set) -> list:
 
     for folder in sorted(by_folder, key=str):
         folder_photos = by_folder[folder]
-        staying = [ph for ph in folder_photos if ph.path not in moved_srcs]
+        staying = [ph for ph in folder_photos if ph.path not in moved_srcs and ph.dt is not None and ph.error is None]
         candidates = [ph for ph in staying if ph.year in target_years]
         if not candidates:
             continue
-        renaming = {ph.path for ph in candidates}
 
-        # 執行照片改名前，重複照片已移走；仍留在資料夾、且本身不會改名的項目占用其名稱
         try:
             existing = [c.name for c in folder.iterdir()]
         except OSError:
@@ -964,14 +1359,17 @@ def plan_file_renames(photos: list, moved_srcs: set, target_years: set) -> list:
                 continue  # 會被改名的照片，其原名稱將被釋放
             occupied.add(_norm(name))
 
-        # 依「同一秒 + 副檔名」分組
+        assigned = set(occupied)
+        planned = []  # (ph, name, note)
+
+        full = [ph for ph in candidates if ph.date_precision in ("time", "day")]
+        partial = [ph for ph in candidates if ph.date_precision in ("month", "year")]
+
         groups = defaultdict(list)
-        for ph in candidates:
+        for ph in full:
             _, ext = _split_ext_lower(ph.path.name)
             groups[(ph.dt.strftime("%Y%m%d_%H%M%S"), ext)].append(ph)
 
-        assigned = set(occupied)
-        planned = []
         for (stamp, ext), members in sorted(groups.items()):
             members.sort(key=lambda ph: (ph.path.name, str(ph.path)))
             burst = len(members) > 1
@@ -982,23 +1380,57 @@ def plan_file_renames(photos: list, moved_srcs: set, target_years: set) -> list:
                 else:
                     name = f"{stamp}{ext}"
                     k = 0
-                # 目標名稱被占用（且不是自己目前的名稱）時，改用下一個 _NN
                 while _norm(name) in assigned and _norm(name) != _norm(ph.path.name):
                     k += 1
                     name = f"{stamp}_{k:02d}{ext}"
                 assigned.add(_norm(name))
-                planned.append((ph, name, burst))
+                note = ""
+                if burst:
+                    note = "連拍同秒，加序號"
+                elif _split_ext_lower(name)[0] != stamp:
+                    note = "目標名稱已被占用，加序號"
+                planned.append((ph, name, note))
 
-        for ph, name, burst in planned:
+        # 只有年月或只有年：YYYYMM_001 / YYYY_001
+        pgroups = defaultdict(list)
+        for ph in partial:
+            _, ext = _split_ext_lower(ph.path.name)
+            if ph.date_precision == "year":
+                prefix = f"{ph.dt.year:04d}"
+            else:
+                prefix = f"{ph.dt.year:04d}{ph.dt.month:02d}"
+            pgroups[(prefix, ext)].append(ph)
+
+        for (prefix, ext), members in sorted(pgroups.items()):
+            members.sort(key=lambda ph: (ph.seq is None, ph.seq if ph.seq is not None else 0, ph.path.name, str(ph.path)))
+            used_seq = set()
+            next_seq = 1
+            for ph in members:
+                if ph.seq is not None and ph.seq not in used_seq:
+                    seq = ph.seq
+                else:
+                    seq = next_seq
+                    while seq in used_seq:
+                        seq += 1
+                width = max(3, len(str(seq)))
+                name = f"{prefix}_{seq:0{width}d}{ext}"
+                while _norm(name) in assigned and _norm(name) != _norm(ph.path.name):
+                    seq += 1
+                    width = max(3, len(str(seq)))
+                    name = f"{prefix}_{seq:0{width}d}{ext}"
+                used_seq.add(seq)
+                next_seq = max(next_seq, seq + 1)
+                assigned.add(_norm(name))
+                note = "只有年月，使用年月＋序號" if ph.date_precision == "month" else "只有年份，使用年份＋序號"
+                if ph.seq is not None and seq != ph.seq:
+                    note += "（序號衝突，改用下一個）"
+                planned.append((ph, name, note))
+
+        for ph, name, note in planned:
             if name == ph.path.name:
-                continue  # 已是目標名稱
-            note = ""
-            if burst:
-                note = "連拍同秒，加序號"
-            elif _split_ext_lower(name)[0] != ph.dt.strftime("%Y%m%d_%H%M%S"):
-                note = "目標名稱已被占用，加序號"
+                continue
             result.append(FileRename(src=ph.path, new_name=name, year=ph.year, note=note))
-    result.sort(key=lambda r: (r.year, str(r.src)))
+    result.sort(key=lambda r: (r.year if r.year is not None else 0, str(r.src)))
     return result
 
 
@@ -1023,7 +1455,8 @@ def format_plan(plan: Plan, executed: bool = False) -> str:
     lines.append(f"處理年份    ：{plan.year_label}")
     lines.append(f"相似門檻    ：{plan.threshold}（phash 漢明距離，越小越嚴格）")
     lines.append(f"線上地點查詢：{'開啟（Nominatim zh-TW）' if plan.geocode_enabled else '關閉'}")
-    lines.append(f"照片重新命名：{'開啟（YYYYMMDD_HHMMSS）' if plan.rename_files else '關閉'}")
+    lines.append(f"照片重新命名：{'開啟（YYYYMMDD_HHMMSS；只有年月時為 YYYYMM_序號）' if plan.rename_files else '關閉'}")
+    lines.append(f"修改時間備援：{'開啟' if getattr(plan, 'use_mtime_fallback', True) else '關閉（沒有其他日期來源的照片列入「未知日期」）'}")
     lines.append(f"產生時間    ：{plan.created_at:%Y-%m-%d %H:%M:%S}")
     lines.append("")
 
@@ -1038,8 +1471,9 @@ def format_plan(plan: Plan, executed: bool = False) -> str:
         if renames:
             for r in renames:
                 extra = f"  ※ {r.note}" if r.note else ""
+                loc_text = r.location if r.location else "（無地點）"
                 lines.append(f"  [重新命名] {_rel(r.src, root)}  →  {_rel(r.dst, root)}"
-                             f"  （{r.photo_count} 張，{r.year_month}，{r.location}）{extra}")
+                             f"  （{r.photo_count} 張，{r.year_month}，{loc_text}）{extra}")
         else:
             lines.append("  （無需重新命名的資料夾）")
         if unchanged:
@@ -1074,6 +1508,24 @@ def format_plan(plan: Plan, executed: bool = False) -> str:
             lines.append(f"小計：重新命名 {len(renames)} 個資料夾，移動 {len(moves)} 張重複照片")
         lines.append("")
 
+    if getattr(plan, "include_unknown", False):
+        umoves = list(getattr(plan, "unknown_moves", []) or [])
+        udups = [m for m in plan.moves if m.year == UNKNOWN_DATE_LABEL]
+        lines.append("-" * 64)
+        lines.append(f"【{UNKNOWN_DATE_LABEL}】沒有任何日期來源的照片 {len(umoves) + len(udups)} 張")
+        lines.append("-" * 64)
+        lines.append(f"保留原檔名，移到「{UNKNOWN_DATE_DIR_NAME}」供手動確認（{len(umoves)} 張）")
+        if umoves:
+            for m in umoves:
+                lines.append(f"  [移動] {_rel(m.src, root)}  →  {_rel(m.dst, root)}  （保留原檔名）")
+        else:
+            lines.append("  （沒有需要移到「未知日期」的照片）")
+        if udups:
+            lines.append(f"其中重複的照片改移到「{PENDING_DIR_NAME}/{UNKNOWN_DATE_LABEL}」（{len(udups)} 張）")
+            for m in udups:
+                lines.append(f"    [移動] {_rel(m.src, root)}  →  {_rel(m.dst, root)}  （距離 {m.distance}）")
+        lines.append("")
+
     if plan.warnings:
         lines.append("-" * 64)
         lines.append(f"注意事項（{len(plan.warnings)}）")
@@ -1085,6 +1537,8 @@ def format_plan(plan: Plan, executed: bool = False) -> str:
     total_line = f"總計：重新命名 {len(plan.renames)} 個資料夾，移動 {len(plan.moves)} 張重複照片到「{PENDING_DIR_NAME}」"
     if plan.rename_files:
         total_line += f"，重新命名 {len(plan.file_renames)} 張照片"
+    if getattr(plan, "include_unknown", False):
+        total_line += f"，移動 {len(getattr(plan, 'unknown_moves', []) or [])} 張無日期照片到「{UNKNOWN_DATE_DIR_NAME}」"
     lines.append(total_line)
     if not executed:
         lines.append("※ 目前為預覽模式，沒有修改、重新命名或移動任何檔案或資料夾。")
@@ -1106,6 +1560,7 @@ class ExecutionResult:
     renamed: int = 0
     moved: int = 0
     files_renamed: int = 0
+    unknown_moved: int = 0
     errors: list = field(default_factory=list)
     log: list = field(default_factory=list)
 
@@ -1126,7 +1581,8 @@ def execute_plan(plan: Plan, progress: ProgressCB = None) -> ExecutionResult:
     result = ExecutionResult()
     root = plan.root
     file_renames = list(getattr(plan, "file_renames", []) or [])
-    total = len(plan.moves) + len(plan.renames) + len(file_renames)
+    unknown_moves = list(getattr(plan, "unknown_moves", []) or [])
+    total = len(plan.moves) + len(plan.renames) + len(file_renames) + len(unknown_moves)
     done = 0
 
     # 1. 移動重複照片
@@ -1146,6 +1602,24 @@ def execute_plan(plan: Plan, progress: ProgressCB = None) -> ExecutionResult:
             result.errors.append(f"移動失敗：{_rel(m.src, root)}（{exc}）")
         if progress:
             progress("移動重複照片", done, total)
+
+    # 1b. 沒有日期來源的照片：保留原檔名，移到 <根目錄>/未知日期/
+    for m in unknown_moves:
+        done += 1
+        try:
+            if not m.src.is_file():
+                raise FileNotFoundError("來源檔案不存在（可能已被移動）")
+            m.dst.parent.mkdir(parents=True, exist_ok=True)
+            dst = m.dst
+            if dst.exists():
+                dst = unique_destination(dst.parent, m.src.name, set())
+            shutil.move(str(m.src), str(dst))
+            result.unknown_moved += 1
+            result.log.append(f"[已移到未知日期] {_rel(m.src, root)}  →  {_rel(dst, root)}")
+        except Exception as exc:
+            result.errors.append(f"移到未知日期失敗：{_rel(m.src, root)}（{exc}）")
+        if progress:
+            progress("移動未知日期照片", done, total)
 
     # 2. 重新命名照片（在原資料夾內，兩階段暫存改名）
     by_folder = defaultdict(list)
@@ -1247,7 +1721,8 @@ def format_execution_result(result: ExecutionResult) -> str:
     lines = ["", "=" * 64, "執行結果", "=" * 64]
     lines.extend(result.log)
     lines.append(f"完成：重新命名 {result.renamed} 個資料夾，移動 {result.moved} 張重複照片，"
-                 f"重新命名 {result.files_renamed} 張照片。")
+                 f"重新命名 {result.files_renamed} 張照片，"
+                 f"移動 {result.unknown_moved} 張無日期照片到「{UNKNOWN_DATE_DIR_NAME}」。")
     if result.errors:
         lines.append(f"發生 {len(result.errors)} 個錯誤：")
         lines.extend(f"  ! {e}" for e in result.errors)
@@ -1261,11 +1736,13 @@ def parse_year_arg(value: Optional[str]):
     """解析 --year：None、'all'（全部）或年份數字。"""
     if value is None:
         return "unset"
-    v = str(value).strip().lower()
-    if v in ("all", "全部", "*"):
+    v = str(value).strip()
+    if v.lower() in ("all", "全部", "*"):
         return None
+    if v in (UNKNOWN_DATE_LABEL, "unknown", "未知"):
+        return [UNKNOWN_DATE_LABEL]
     if not re.fullmatch(r"\d{4}", v):
-        raise argparse.ArgumentTypeError(f"年份格式錯誤：{value}（請輸入 4 位數年份或 all）")
+        raise argparse.ArgumentTypeError(f"年份格式錯誤：{value}（請輸入 4 位數年份、all 或 未知日期）")
     return [int(v)]
 
 
@@ -1276,11 +1753,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     "預設只印出計畫，不會修改任何檔案。不加任何參數時開啟圖形介面。",
     )
     p.add_argument("--root", help="照片根目錄")
-    p.add_argument("--year", help="要處理的年份（例如 2023），或 all 代表全部年份依序分年。"
+    p.add_argument("--year", help="要處理的年份（例如 2023），或 all 代表全部年份依序分年，"
+                                  "或 未知日期 只處理沒有日期來源的照片。"
                                   "未指定時只列出可用年份，不會處理")
     p.add_argument("--threshold", type=int, default=DEFAULT_THRESHOLD,
                    help=f"imagehash 漢明距離門檻（預設 {DEFAULT_THRESHOLD}）")
-    p.add_argument("--no-geocode", action="store_true", help="停用線上地點查詢（只用快取，否則為未知地點）")
+    p.add_argument("--no-geocode", action="store_true", help="停用線上地點查詢（只用快取；沒有 GPS 地點時改從資料夾名稱判斷，仍沒有則地點留白）")
     p.add_argument("--execute", action="store_true", help="產生計畫後實際執行（預設只預覽）")
     p.add_argument("--scan-years", action="store_true", help="只列出可用年份")
     p.add_argument("--save-plan", metavar="檔案", help="將計畫另存為文字檔（.txt）")
@@ -1288,6 +1766,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="同時將保留的照片重新命名為 YYYYMMDD_HHMMSS.ext（命令列預設不重新命名照片）")
     p.add_argument("--no-rename-files", dest="rename_files", action="store_false",
                    help="不要重新命名照片（命令列預設）")
+    p.add_argument("--no-mtime-fallback", action="store_true",
+                   help="不要用檔案修改時間當作日期備援；沒有其他日期來源的照片列入「未知日期」")
     p.add_argument("--gui", action="store_true", help="開啟圖形介面")
     return p
 
@@ -1304,12 +1784,19 @@ def run_cli(args) -> int:
     def progress(stage, i, total):
         pass
 
-    photos = scan_photos(root, progress)
+    use_mtime = not bool(getattr(args, "no_mtime_fallback", False))
+    photos = scan_photos(root, progress, use_mtime_fallback=use_mtime)
     years = scan_years(root, photos)
+    unknown_count = sum(1 for ph in photos if ph.dt is None)
     if args.scan_years or args.year is None:
         print(f"根目錄：{root}")
         print(f"照片數量：{len(photos)}")
-        print("可用年份：" + ("、".join(str(y) for y in years) if years else "（沒有找到照片）"))
+        year_text = "、".join(str(y) for y in years) if years else "（沒有找到照片）"
+        if unknown_count:
+            year_text = (year_text + "、" if years else "") + UNKNOWN_DATE_LABEL
+        print("可用年份：" + year_text)
+        if unknown_count:
+            print(f"未知日期：{unknown_count} 張照片沒有任何日期來源（可用 --year 未知日期 處理）")
         if not args.scan_years:
             print("請以 --year 指定要處理的年份（分年處理），或 --year all 依序處理全部年份。")
         if args.execute:
@@ -1324,7 +1811,8 @@ def run_cli(args) -> int:
         return 2
 
     plan = build_plan(root, years=year_sel, threshold=args.threshold, geocode=not args.no_geocode, photos=photos,
-                      rename_files=bool(getattr(args, "rename_files", False)))
+                      rename_files=bool(getattr(args, "rename_files", False)),
+                      use_mtime_fallback=use_mtime)
     text = format_plan(plan)
     print(text)
     if args.save_plan:
@@ -1360,6 +1848,7 @@ class PhotoOrganizerApp:
         self.threshold_var = tk.IntVar(value=DEFAULT_THRESHOLD)
         self.geocode_var = tk.BooleanVar(value=True)
         self.rename_files_var = tk.BooleanVar(value=True)  # 預設同時重新命名照片
+        self.mtime_var = tk.BooleanVar(value=True)  # 預設使用檔案修改時間作為日期備援
         self.status_var = tk.StringVar(value="請選擇照片根目錄，然後按「掃描年份」。")
 
         self.plan: Optional[Plan] = None
@@ -1375,7 +1864,7 @@ class PhotoOrganizerApp:
         self._poll_queue()
 
         # 設定變更時，先前的計畫即失效
-        for var in (self.root_var, self.year_var, self.threshold_var, self.geocode_var, self.rename_files_var):
+        for var in (self.root_var, self.year_var, self.threshold_var, self.geocode_var, self.rename_files_var, self.mtime_var):
             var.trace_add("write", lambda *_: self._invalidate_plan())
 
     # ----- 配色（溫暖、繽紛的相簿風格） -----
@@ -1569,13 +2058,18 @@ class PhotoOrganizerApp:
         self.chk_geocode = ttk.Checkbutton(opt, text="線上查詢地點（Nominatim 繁體中文）", variable=self.geocode_var,
                                            style="Card.TCheckbutton")
         self.chk_geocode.grid(row=1, column=0, columnspan=3, sticky="w", padx=4, pady=(8, 0))
-        ttk.Label(opt, text="（取消勾選＝離線模式：只用快取，否則標為「未知地點」）", style="Muted.TLabel").grid(
+        ttk.Label(opt, text="（取消勾選＝離線模式：只用快取；沒有地點時改看資料夾名稱，仍沒有則留白）", style="Muted.TLabel").grid(
             row=1, column=3, columnspan=2, sticky="w", pady=(8, 0))
         self.chk_rename_files = ttk.Checkbutton(opt, text="同時重新命名照片（YYYYMMDD_HHMMSS）",
                                                 variable=self.rename_files_var, style="Card.TCheckbutton")
         self.chk_rename_files.grid(row=2, column=0, columnspan=3, sticky="w", padx=4, pady=(6, 0))
         ttk.Label(opt, text="（同一秒的連拍會加上 _01、_02；移到「待刪」的重複照片保留原檔名）", style="Muted.TLabel").grid(
             row=2, column=3, columnspan=2, sticky="w", pady=(6, 0))
+        self.chk_mtime = ttk.Checkbutton(opt, text="沒有其他日期時，使用檔案修改時間",
+                                         variable=self.mtime_var, style="Card.TCheckbutton")
+        self.chk_mtime.grid(row=3, column=0, columnspan=3, sticky="w", padx=4, pady=(6, 0))
+        ttk.Label(opt, text="（若照片複製過、修改時間變成今天，可取消勾選，改列入「未知日期」）", style="Muted.TLabel").grid(
+            row=3, column=3, columnspan=2, sticky="w", pady=(6, 0))
 
         # 動作按鈕（卡片）
         act = ttk.Frame(frm, style="Card.TFrame", padding=8)
@@ -1721,7 +2215,7 @@ class PhotoOrganizerApp:
         except Exception:
             th = DEFAULT_THRESHOLD
         return (self.root_var.get().strip(), self.year_var.get(), th, bool(self.geocode_var.get()),
-                bool(self.rename_files_var.get()))
+                bool(self.rename_files_var.get()), bool(self.mtime_var.get()))
 
     def _invalidate_plan(self):
         if self.plan is not None and self._signature() != self.plan_signature:
@@ -1760,6 +2254,8 @@ class PhotoOrganizerApp:
             return "unset"
         if label == ALL_YEARS_LABEL:
             return None
+        if label == UNKNOWN_DATE_LABEL:
+            return [UNKNOWN_DATE_LABEL]
         try:
             return [int(label)]
         except ValueError:
@@ -1828,20 +2324,31 @@ class PhotoOrganizerApp:
         if root is None:
             return
 
+        use_mtime = bool(self.mtime_var.get())
+
         def work(progress):
-            photos = scan_photos(root, progress, self.cancel_event)
+            photos = scan_photos(root, progress, self.cancel_event, use_mtime_fallback=use_mtime)
             return photos, scan_years(root, photos)
 
         def done(result):
             photos, years = result
+            unknown_count = sum(1 for ph in photos if ph.dt is None)
             values = [str(y) for y in years]
-            if years:
+            if unknown_count:
+                values.append(UNKNOWN_DATE_LABEL)
+            if years or unknown_count:
                 values.append(ALL_YEARS_LABEL)
             self.combo_year.configure(values=values)
             # 預設選擇最新的單一年份，而不是全部年份
-            self.year_var.set(str(years[-1]) if years else "")
+            if years:
+                self.year_var.set(str(years[-1]))
+            elif unknown_count:
+                self.year_var.set(UNKNOWN_DATE_LABEL)
+            else:
+                self.year_var.set("")
+            extra = f"，未知日期 {unknown_count} 張" if unknown_count else ""
             self.status_var.set(
-                f"掃描完成：{len(photos)} 張照片，可用年份：{'、'.join(str(y) for y in years) or '無'}。"
+                f"掃描完成：{len(photos)} 張照片，可用年份：{'、'.join(str(y) for y in years) or '無'}{extra}。"
                 "請選擇年份後按「產生整理計畫（預覽，不執行）」。"
             )
 
@@ -1864,11 +2371,13 @@ class PhotoOrganizerApp:
             threshold = DEFAULT_THRESHOLD
         geocode = bool(self.geocode_var.get())
         rename_files = bool(self.rename_files_var.get())
+        use_mtime = bool(self.mtime_var.get())
         signature = self._signature()
 
         def work(progress):
             plan = build_plan(root, years=years, threshold=threshold, geocode=geocode,
-                              progress=progress, cancel=self.cancel_event, rename_files=rename_files)
+                              progress=progress, cancel=self.cancel_event, rename_files=rename_files,
+                              use_mtime_fallback=use_mtime)
             return plan, format_plan(plan)
 
         def done(result):
