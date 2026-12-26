@@ -1463,6 +1463,69 @@ def _split_ext_lower(name: str) -> tuple:
     return stem, ext.lower()
 
 
+# 本工具產生的標準檔名（二次整理時保持不變）
+_STD_DATETIME = re.compile(r"^(\d{8})_(\d{6})(?:_(\d{2,}))?$")
+_STD_DAY_SEQ = re.compile(r"^(\d{8})_(\d+)$")
+_STD_YM_SEQ = re.compile(r"^(\d{6})_(\d{3,})$")
+_STD_YEAR_SEQ = re.compile(r"^(\d{4})_(\d{3,})$")
+
+
+def standardized_name_info(name: str) -> Optional[tuple]:
+    """
+    判斷檔名是否已經是本工具產生的標準格式。
+
+    回傳 (種類, 前綴, 序號或 None)：
+    * "datetime"：YYYYMMDD_HHMMSS 或 YYYYMMDD_HHMMSS_NN（HHMMSS 須為合法時間）
+    * "day_seq"：YYYYMMDD_NNN（序號至少 3 位數；6 位數且為合法時間者視為 datetime）
+    * "month_seq"：YYYYMM_NNN
+    * "year_seq"：YYYY_NNN
+    不是標準格式時回傳 None。
+    """
+    stem, _ext = os.path.splitext(str(name))
+    m = _STD_DATETIME.fullmatch(stem)
+    if m:
+        d, t = m.group(1), m.group(2)
+        if _valid_filename_datetime(d[:4], d[4:6], d[6:8], t[:2], t[2:4], t[4:6]) is not None:
+            return ("datetime", d + "_" + t, int(m.group(3)) if m.group(3) is not None else None)
+    m = _STD_DAY_SEQ.fullmatch(stem)
+    if m:
+        d, s = m.group(1), m.group(2)
+        if _valid_filename_datetime(d[:4], d[4:6], d[6:8]) is not None:
+            if len(s) >= 3:
+                if len(s) == 6 and int(s[:2]) <= 23 and int(s[2:4]) <= 59 and int(s[4:6]) <= 59:
+                    return ("datetime", d + "_" + s, None)
+                return ("day_seq", d, int(s))
+    m = _STD_YM_SEQ.fullmatch(stem)
+    if m and _valid_year_month(m.group(1)[:4], m.group(1)[4:6]) is not None:
+        return ("month_seq", m.group(1), int(m.group(2)))
+    m = _STD_YEAR_SEQ.fullmatch(stem)
+    if m and _valid_year(m.group(1)) is not None:
+        return ("year_seq", m.group(1), int(m.group(2)))
+    return None
+
+
+def _standardized_matches_photo(ph, info_std: tuple) -> bool:
+    """
+    標準格式檔名是否與照片目前判定的日期一致。
+    一致才視為「已整理完成」而保持不變；若 EXIF 顯示的時間與檔名不同
+    （例如兩個檔名互換），仍依原本規則重新命名。
+    """
+    kind, prefix, _seq = info_std
+    if ph.dt is None:
+        return False
+    if kind == "datetime":
+        return ph.date_precision in ("time", "day") and prefix == ph.dt.strftime("%Y%m%d_%H%M%S")
+    if kind == "day_seq":
+        # 有真正的時間（EXIF 或檔名時間）時，仍依時間命名
+        return ph.date_precision != "time" and prefix == ph.dt.strftime("%Y%m%d")
+    if kind == "month_seq":
+        return ph.date_precision == "month" and prefix == ph.dt.strftime("%Y%m")
+    if kind == "year_seq":
+        return ph.date_precision == "year" and prefix == f"{ph.dt.year:04d}"
+    return False
+
+
+
 def plan_file_renames(photos: list, moved_srcs: set, target_years: set) -> list:
     """
     規劃保留照片的重新命名。
@@ -1476,6 +1539,8 @@ def plan_file_renames(photos: list, moved_srcs: set, target_years: set) -> list:
     * 同一資料夾中同一秒（且副檔名相同）有多張保留照片時（例如連拍），依原檔名排序加上 _01、_02 …
     * 目標名稱已被占用時，改用下一個可用的後綴。
     * 已經是目標名稱的照片不列入計畫（不變更）。
+    * 已經是本工具標準格式的照片（YYYYMMDD_NNN、YYYYMMDD_HHMMSS、YYYYMMDD_HHMMSS_NN、
+      YYYYMM_NNN、YYYY_NNN）二次整理時保持原檔名；同一資料夾新加入的照片接在既有最大序號之後編號。
     """
     result = []
     by_folder = defaultdict(list)
@@ -1494,9 +1559,20 @@ def plan_file_renames(photos: list, moved_srcs: set, target_years: set) -> list:
         except OSError:
             existing = []
         moved_names = {_norm(ph.path.name) for ph in folder_photos if ph.path in moved_srcs}
+        # 已經是標準格式的照片：二次整理時保持原檔名，不重新命名
+        std_info = {}
+        for ph in candidates:
+            info_std = standardized_name_info(ph.path.name)
+            if info_std is not None and _standardized_matches_photo(ph, info_std):
+                std_info[ph.path] = info_std
+        locked_names = {_norm(ph.path.name) for ph in candidates if ph.path in std_info}
+
         occupied = set()
         for name in existing:
             if _norm(name) in moved_names:
+                continue
+            if _norm(name) in locked_names:
+                occupied.add(_norm(name))  # 標準格式照片保持不變，名稱仍被占用
                 continue
             if any(_norm(ph.path.name) == _norm(name) for ph in candidates):
                 continue  # 會被改名的照片，其原名稱將被釋放
@@ -1505,9 +1581,24 @@ def plan_file_renames(photos: list, moved_srcs: set, target_years: set) -> list:
         assigned = set(occupied)
         planned = []  # (ph, name, note)
 
-        full = [ph for ph in candidates if ph.date_precision in ("time", "day")]
-        partial = [ph for ph in candidates if ph.date_precision in ("month", "year")]
-        line_days = [ph for ph in candidates if ph.date_precision in ("line_day", "seq_day")]
+        renameable = [ph for ph in candidates if ph.path not in std_info]
+        full = [ph for ph in renameable if ph.date_precision in ("time", "day")]
+        partial = [ph for ph in renameable if ph.date_precision in ("month", "year")]
+        line_days = [ph for ph in renameable if ph.date_precision in ("line_day", "seq_day")]
+
+        # 同一資料夾內已是標準格式的照片所占用的序號（依種類、前綴、副檔名）
+        locked_seq = defaultdict(set)      # (kind, prefix, ext) -> {序號}
+        locked_dt = defaultdict(list)      # (stamp, ext) -> [(是否有後綴, 後綴)]
+        for ph in candidates:
+            info_std = std_info.get(ph.path)
+            if info_std is None:
+                continue
+            kind, prefix, seq = info_std
+            _, ext_l = _split_ext_lower(ph.path.name)
+            if kind == "datetime":
+                locked_dt[(prefix, ext_l)].append(seq)
+            else:
+                locked_seq[(kind, prefix, ext_l)].add(seq)
 
         groups = defaultdict(list)
         for ph in full:
@@ -1516,6 +1607,21 @@ def plan_file_renames(photos: list, moved_srcs: set, target_years: set) -> list:
 
         for (stamp, ext), members in sorted(groups.items()):
             members.sort(key=lambda ph: (ph.path.name, str(ph.path)))
+            locked_here = locked_dt.get((stamp, ext), [])
+            if locked_here:
+                # 已有標準時間檔名：保持不動，其他照片改用尚未使用的 _NN 後綴
+                used_suffix = {s for s in locked_here if s is not None}
+                k = 0
+                for ph in members:
+                    while True:
+                        k += 1
+                        name = f"{stamp}_{k:02d}{ext}"
+                        if k not in used_suffix and not (_norm(name) in assigned and _norm(name) != _norm(ph.path.name)):
+                            break
+                    used_suffix.add(k)
+                    assigned.add(_norm(name))
+                    planned.append((ph, name, "同一秒已有標準檔名，加序號"))
+                continue
             burst = len(members) > 1
             for i, ph in enumerate(members, 1):
                 if burst:
@@ -1547,10 +1653,12 @@ def plan_file_renames(photos: list, moved_srcs: set, target_years: set) -> list:
 
         for (prefix, ext), members in sorted(pgroups.items()):
             members.sort(key=lambda ph: (ph.seq is None, ph.seq if ph.seq is not None else 0, ph.path.name, str(ph.path)))
-            used_seq = set()
-            next_seq = 1
+            kind = "year_seq" if len(prefix) == 4 else "month_seq"
+            locked_here = locked_seq.get((kind, prefix, ext), set())
+            used_seq = set(locked_here)
+            next_seq = (max(locked_here) + 1) if locked_here else 1
             for ph in members:
-                if ph.seq is not None and ph.seq not in used_seq:
+                if not locked_here and ph.seq is not None and ph.seq not in used_seq:
                     seq = ph.seq
                 else:
                     seq = next_seq
@@ -1578,10 +1686,12 @@ def plan_file_renames(photos: list, moved_srcs: set, target_years: set) -> list:
 
         for (prefix, ext), members in sorted(lgroups.items()):
             members.sort(key=lambda ph: (ph.seq is None, ph.seq if ph.seq is not None else 0, ph.path.name, str(ph.path)))
-            used_seq = set()
-            next_seq = 1
+            # 已整理過的 YYYYMMDD_NNN 可能因精度為「日」而不在本群組，因此從整個資料夾的標準檔名收集
+            locked_here = locked_seq.get(("day_seq", prefix, ext), set())
+            used_seq = set(locked_here)
+            next_seq = (max(locked_here) + 1) if locked_here else 1
             for ph in members:
-                if ph.seq is not None and ph.seq not in used_seq:
+                if not locked_here and ph.seq is not None and ph.seq not in used_seq:
                     seq = ph.seq
                 else:
                     seq = next_seq
